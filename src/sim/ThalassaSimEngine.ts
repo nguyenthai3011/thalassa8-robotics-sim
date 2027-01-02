@@ -207,11 +207,15 @@ export class ThalassaSimEngine {
   private heldCoral: THREE.Object3D | null = null;
   private heldDebris: THREE.Object3D | null = null;
 
-  // Dual 5-DOF Robotic Arms
+  // Dual 5-DOF Robotic Arms & Smooth Cubic Trajectory Waypoints
   private leftArm: ArmKinematicChain | null = null;
   private rightArm: ArmKinematicChain | null = null;
   private leftTargetWorld = new THREE.Vector3(-0.38, 0.98, 0.22);
   private rightTargetWorld = new THREE.Vector3(0.38, 1.02, 0.22);
+  private smoothedLeftTarget = new THREE.Vector3(-0.38, 0.98, 0.22);
+  private smoothedRightTarget = new THREE.Vector3(0.38, 1.02, 0.22);
+  private leftStageStart = new THREE.Vector3(-0.38, 0.98, 0.22);
+  private rightStageStart = new THREE.Vector3(0.38, 1.02, 0.22);
   private leftGizmo!: THREE.Mesh;
   private rightGizmo!: THREE.Mesh;
 
@@ -911,12 +915,17 @@ export class ThalassaSimEngine {
       if ((node as THREE.Mesh).isMesh) {
         const mesh = node as THREE.Mesh;
         if (Array.isArray(mesh.material)) return;
-        const cloned = (mesh.material as THREE.MeshStandardMaterial).clone();
-        if ('emissiveIntensity' in cloned) {
-          cloned.emissiveIntensity = glowStrength;
+        // Clone once per coral specimen so per-frame UV curing only updates a float uniform (zero shader recompile lag!)
+        if (!mesh.userData.__uniqueBioMat) {
+          const cloned = (mesh.material as THREE.MeshStandardMaterial).clone();
+          mesh.material = cloned;
+          mesh.userData.__uniqueBioMat = cloned;
+          this.originalMaterials.set(mesh.uuid, cloned);
         }
-        mesh.material = cloned;
-        this.originalMaterials.set(mesh.uuid, cloned);
+        const bioMat = mesh.userData.__uniqueBioMat as THREE.MeshStandardMaterial;
+        if ('emissiveIntensity' in bioMat) {
+          bioMat.emissiveIntensity = glowStrength;
+        }
       }
     });
   }
@@ -928,6 +937,22 @@ export class ThalassaSimEngine {
     this.controlMode = mode;
     this.leftGizmo.visible = mode === 'teleop_ik';
     this.rightGizmo.visible = mode === 'teleop_ik';
+    if (this.leftArm) {
+      this.leftArm.endEffector.getWorldPosition(this.smoothedLeftTarget);
+      this.leftStageStart.copy(this.smoothedLeftTarget);
+      for (let i = 0; i < 5; i++) {
+        this.leftArm.ikAnglesRad[i] = this.leftArm.anglesRad[i];
+        this.leftArm.jointVelRad[i] = 0;
+      }
+    }
+    if (this.rightArm) {
+      this.rightArm.endEffector.getWorldPosition(this.smoothedRightTarget);
+      this.rightStageStart.copy(this.smoothedRightTarget);
+      for (let i = 0; i < 5; i++) {
+        this.rightArm.ikAnglesRad[i] = this.rightArm.anglesRad[i];
+        this.rightArm.jointVelRad[i] = 0;
+      }
+    }
     if (mode === 'pilot_wasd') {
       this.uvLaserActive = false;
       this.sonarConeMesh.visible = false;
@@ -1179,8 +1204,11 @@ export class ThalassaSimEngine {
     oceanAudio.unlock();
     oceanAudio.playServoLock();
     if (!this.leftArm) return;
-    this.leftArm.gripperClosed = this.leftArm.gripperClosed > 0.5 ? 0 : 1;
-    applyJointAngles(this.leftArm);
+    this.leftArm.targetGripperClosed = this.leftArm.targetGripperClosed > 0.5 ? 0 : 1;
+    if (this.controlMode === 'manual_fk') {
+      this.leftArm.gripperClosed = this.leftArm.targetGripperClosed;
+      applyJointAngles(this.leftArm);
+    }
     this.emitTelemetry();
   }
 
@@ -1231,6 +1259,22 @@ export class ThalassaSimEngine {
     this.activeSocketIdx = 0;
     this.autoStage = 'SCAN';
     this.stageTimer = 0;
+    const initL = this.rovBaseNominal.clone().add(new THREE.Vector3(-0.36, -0.38, 0.85));
+    const initR = this.rovBaseNominal.clone().add(new THREE.Vector3(0.36, -0.38, 0.85));
+    this.leftTargetWorld.copy(initL);
+    this.rightTargetWorld.copy(initR);
+    this.smoothedLeftTarget.copy(initL);
+    this.smoothedRightTarget.copy(initR);
+    this.leftStageStart.copy(initL);
+    this.rightStageStart.copy(initR);
+    if (this.leftArm) {
+      this.leftArm.gripperClosed = 0;
+      this.leftArm.targetGripperClosed = 0;
+      this.leftArm.jointVelRad.fill(0);
+    }
+    if (this.rightArm) {
+      this.rightArm.jointVelRad.fill(0);
+    }
     this.ecosystemReborn = false;
     this.shockwaveProgress = 0;
     this.seafloorMat.uniforms.uPulseProgress.value = 0;
@@ -1704,14 +1748,26 @@ export class ThalassaSimEngine {
     });
   }
 
+  private transitionAutoStage(
+    next: 'SCAN' | 'CLEAR_DEBRIS' | 'PICK' | 'INSERT' | 'UV_CURE' | 'BLOOM' | 'COMPLETE'
+  ): void {
+    this.leftStageStart.copy(this.smoothedLeftTarget);
+    this.rightStageStart.copy(this.smoothedRightTarget);
+    this.autoStage = next;
+    this.stageTimer = 0;
+  }
+
   private updateRoboticsControl(dt: number, t: number): void {
     if (!this.leftArm || !this.rightArm) return;
 
     if (this.controlMode === 'auto') {
       this.stepAutonomousTwoStageSurgery(dt, t);
+      const smoothAlpha = 1.0 - Math.exp(-dt * 10.5);
+      this.smoothedLeftTarget.lerp(this.leftTargetWorld, smoothAlpha);
+      this.smoothedRightTarget.lerp(this.rightTargetWorld, smoothAlpha);
       const carrying = this.heldCoral !== null || this.heldDebris !== null;
-      solveArmIK(this.leftArm, this.leftTargetWorld, dt, this.currentSpeedMs, carrying, 10, this.reefCollider);
-      solveArmIK(this.rightArm, this.rightTargetWorld, dt, this.currentSpeedMs, false, 10, this.reefCollider);
+      solveArmIK(this.leftArm, this.smoothedLeftTarget, dt, this.currentSpeedMs, carrying, 8, this.reefCollider);
+      solveArmIK(this.rightArm, this.smoothedRightTarget, dt, this.currentSpeedMs, false, 8, this.reefCollider);
     } else if (this.controlMode === 'pilot_wasd') {
       const nearest = this.sockets.find((s) => !s.grafted) ?? this.sockets[0];
       if (nearest && this.rovRoot.position.distanceTo(nearest.worldPos) < 1.95) {
@@ -1722,8 +1778,11 @@ export class ThalassaSimEngine {
         this.leftTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(-0.36, -0.38, 0.85));
         this.rightTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(0.36, -0.38, 0.85));
       }
-      solveArmIK(this.leftArm, this.leftTargetWorld, dt, this.currentSpeedMs, false, 10, this.reefCollider);
-      solveArmIK(this.rightArm, this.rightTargetWorld, dt, this.currentSpeedMs, false, 10, this.reefCollider);
+      const smoothAlpha = 1.0 - Math.exp(-dt * 9.0);
+      this.smoothedLeftTarget.lerp(this.leftTargetWorld, smoothAlpha);
+      this.smoothedRightTarget.lerp(this.rightTargetWorld, smoothAlpha);
+      solveArmIK(this.leftArm, this.smoothedLeftTarget, dt, this.currentSpeedMs, false, 8, this.reefCollider);
+      solveArmIK(this.rightArm, this.smoothedRightTarget, dt, this.currentSpeedMs, false, 8, this.reefCollider);
     } else if (this.controlMode === 'teleop_ik') {
       if (this.reefCollider) {
         this.reefCollider.clampTargetOutsideReef(this.leftTargetWorld, 0.022, true);
@@ -1733,19 +1792,19 @@ export class ThalassaSimEngine {
       this.rightGizmo.position.copy(this.rightTargetWorld);
       this.leftGizmo.rotation.y = t * 1.4;
       this.rightGizmo.rotation.y = -t * 1.4;
+      this.smoothedLeftTarget.copy(this.leftTargetWorld);
+      this.smoothedRightTarget.copy(this.rightTargetWorld);
       solveArmIK(
         this.leftArm,
         this.leftTargetWorld,
         dt,
         this.currentSpeedMs,
-        this.leftArm.gripperClosed > 0.5,
-        10,
+        this.leftArm.targetGripperClosed > 0.5,
+        8,
         this.reefCollider
       );
-      solveArmIK(this.rightArm, this.rightTargetWorld, dt, this.currentSpeedMs, false, 10, this.reefCollider);
+      solveArmIK(this.rightArm, this.rightTargetWorld, dt, this.currentSpeedMs, false, 8, this.reefCollider);
     } else {
-      applyJointAngles(this.leftArm);
-      applyJointAngles(this.rightArm);
       enforceArmOutsideSolidReef(this.leftArm, this.reefCollider);
       enforceArmOutsideSolidReef(this.rightArm, this.reefCollider);
     }
@@ -1754,6 +1813,11 @@ export class ThalassaSimEngine {
   private stepAutonomousTwoStageSurgery(dt: number, t: number): void {
     if (!this.leftArm || !this.rightArm) return;
     this.stageTimer += dt;
+
+    const easeCubic = (x: number) => {
+      const c = THREE.MathUtils.clamp(x, 0, 1);
+      return c * c * (3 - 2 * c);
+    };
 
     const socket = this.sockets[this.activeSocketIdx];
     if (!socket || this.autoStage === 'COMPLETE') {
@@ -1765,8 +1829,17 @@ export class ThalassaSimEngine {
       this.missionStageLabel = 'ALL 3/3 REEF SOCKETS RESTORED — GREEN SEA TURTLE & BIOLUMINESCENCE ACTIVE';
       this.uvLaserActive = false;
       this.sonarConeMesh.visible = false;
-      this.leftTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(-0.38, -0.36, 0.90));
-      this.rightTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(0.38, -0.36, 0.90));
+      const u = easeCubic(this.stageTimer / 1.2);
+      this.leftTargetWorld.lerpVectors(
+        this.leftStageStart,
+        this.rovRoot.position.clone().add(new THREE.Vector3(-0.38, -0.36, 0.90)),
+        u
+      );
+      this.rightTargetWorld.lerpVectors(
+        this.rightStageStart,
+        this.rovRoot.position.clone().add(new THREE.Vector3(0.38, -0.36, 0.90)),
+        u
+      );
       if (this.stageTimer >= 8.0) {
         this.resetMission();
       }
@@ -1775,6 +1848,7 @@ export class ThalassaSimEngine {
 
     const carouselPickupPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.08, -0.24, 0.20));
     const basketDropPos = this.rovRoot.position.clone().add(new THREE.Vector3(0.0, -0.19, -0.16));
+    const leftStowPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.36, -0.38, 0.85));
     const socketPos = socket.worldPos;
     const tag = `SOCKET 0${this.activeSocketIdx + 1}/03`;
 
@@ -1783,41 +1857,41 @@ export class ThalassaSimEngine {
       this.missionStageLabel = `${tag} // COOPERATIVE ACOUSTIC & LUMINA-2 LASER SCAN`;
       this.uvLaserActive = false;
       this.sonarConeMesh.visible = true;
-      this.leftArm.gripperClosed = THREE.MathUtils.lerp(this.leftArm.gripperClosed, 0, dt * 6);
+      this.leftArm.targetGripperClosed = 0;
 
-      this.leftTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(-0.36, -0.38, 0.85));
-      this.rightTargetWorld.set(
-        socketPos.x + Math.sin(t * 4.5) * 0.12,
-        socketPos.y + 0.36,
-        socketPos.z + Math.cos(t * 4.5) * 0.12
+      const u = easeCubic(this.stageTimer / 0.85);
+      this.leftTargetWorld.lerpVectors(this.leftStageStart, leftStowPos, u);
+      const scanOrbit = new THREE.Vector3(
+        socketPos.x + Math.sin(t * 2.2) * 0.09,
+        socketPos.y + 0.34,
+        socketPos.z + Math.cos(t * 2.2) * 0.09
       );
+      this.rightTargetWorld.lerpVectors(this.rightStageStart, scanOrbit, u);
 
       const rightTip = new THREE.Vector3();
       this.rightArm.endEffector.getWorldPosition(rightTip);
       this.sonarConeMesh.position.copy(rightTip);
       this.sonarConeMesh.lookAt(socketPos);
 
-      if (this.stageTimer >= 1.85) {
+      if (this.stageTimer >= 1.9) {
         oceanAudio.playSonarPing();
         this.sonarConeMesh.visible = false;
-        this.autoStage = socket.debrisCleared ? 'PICK' : 'CLEAR_DEBRIS';
-        this.stageTimer = 0;
+        this.transitionAutoStage(socket.debrisCleared ? 'PICK' : 'CLEAR_DEBRIS');
       }
     } else if (this.autoStage === 'CLEAR_DEBRIS') {
       this.phaseCode = 'PHASE 02/06';
       this.missionStageLabel = `${tag} // EXTRACTING DEAD RUBBLE TO RECOVERY BASKET`;
-      this.rightTargetWorld.set(socketPos.x + 0.24, socketPos.y + 0.34, socketPos.z + 0.16);
+      const standbyR = new THREE.Vector3(socketPos.x + 0.24, socketPos.y + 0.34, socketPos.z + 0.16);
+      this.rightTargetWorld.lerpVectors(this.rightStageStart, standbyR, easeCubic(this.stageTimer / 0.8));
 
-      if (this.stageTimer < 1.15) {
-        const u = THREE.MathUtils.clamp(this.stageTimer / 1.0, 0, 1);
-        this.leftTargetWorld.lerpVectors(
-          this.rovRoot.position.clone().add(new THREE.Vector3(-0.36, -0.38, 0.85)),
-          socketPos.clone().add(new THREE.Vector3(0, 0.03, 0)),
-          u
-        );
-      } else if (this.stageTimer < 2.3) {
+      const grabPos = socketPos.clone().add(new THREE.Vector3(0, 0.03, 0));
+      if (this.stageTimer < 1.2) {
+        const u = easeCubic(this.stageTimer / 1.1);
+        this.leftTargetWorld.lerpVectors(this.leftStageStart, grabPos, u);
+        this.leftTargetWorld.y += Math.sin(u * Math.PI) * 0.10;
+      } else if (this.stageTimer < 2.4) {
         if (!this.heldDebris && socket.debrisObj) {
-          this.leftArm.gripperClosed = 1;
+          this.leftArm.targetGripperClosed = 1;
           oceanAudio.playServoLock();
           if (socket.debrisObj.parent) socket.debrisObj.parent.remove(socket.debrisObj);
           socket.debrisObj.position.set(0, -0.02, 0.04);
@@ -1827,11 +1901,12 @@ export class ThalassaSimEngine {
           socket.debrisCleared = true;
           (socket.reticle.material as THREE.MeshBasicMaterial).color.setHex(0x6cd3f7);
         }
-        const u = THREE.MathUtils.clamp((this.stageTimer - 1.15) / 1.05, 0, 1);
-        this.leftTargetWorld.lerpVectors(socketPos.clone().add(new THREE.Vector3(0, 0.08, 0)), basketDropPos, u);
+        const u = easeCubic((this.stageTimer - 1.2) / 1.1);
+        this.leftTargetWorld.lerpVectors(grabPos, basketDropPos, u);
+        this.leftTargetWorld.y += Math.sin(u * Math.PI) * 0.16;
       } else {
         if (this.heldDebris) {
-          this.leftArm.gripperClosed = 0;
+          this.leftArm.targetGripperClosed = 0;
           if (this.heldDebris.parent) this.heldDebris.parent.remove(this.heldDebris);
           if (this.debrisBasket) {
             this.heldDebris.position.set((this.activeSocketIdx - 1) * 0.035, 0.015, 0);
@@ -1840,22 +1915,23 @@ export class ThalassaSimEngine {
           }
           this.heldDebris = null;
         }
-        this.autoStage = 'PICK';
-        this.stageTimer = 0;
+        this.transitionAutoStage('PICK');
       }
     } else if (this.autoStage === 'PICK') {
       this.phaseCode = 'PHASE 03/06';
       this.missionStageLabel = `${tag} // RETRIEVING ACROPORA PLUG FROM NURSERY CAROUSEL`;
-      this.leftTargetWorld.copy(carouselPickupPos);
-      this.rightTargetWorld.set(socketPos.x + 0.24, socketPos.y + 0.32, socketPos.z + 0.18);
+      const u = easeCubic(this.stageTimer / 0.95);
+      this.leftTargetWorld.lerpVectors(this.leftStageStart, carouselPickupPos, u);
+      const standbyR = new THREE.Vector3(socketPos.x + 0.24, socketPos.y + 0.32, socketPos.z + 0.18);
+      this.rightTargetWorld.lerpVectors(this.rightStageStart, standbyR, u);
 
       if (this.carouselTray) {
         const desiredYaw = -(this.activeSocketIdx * Math.PI * 2) / 5;
         this.carouselTray.rotation.y = THREE.MathUtils.lerp(this.carouselTray.rotation.y, desiredYaw, dt * 5);
       }
 
-      if (this.stageTimer >= 1.15 && !this.heldCoral) {
-        this.leftArm.gripperClosed = 1;
+      if (this.stageTimer >= 1.2 && !this.heldCoral) {
+        this.leftArm.targetGripperClosed = 1;
         oceanAudio.playServoLock();
         const spec = this.carouselSpecimens[this.activeSocketIdx];
         if (spec) {
@@ -1870,41 +1946,44 @@ export class ThalassaSimEngine {
         }
       }
 
-      if (this.stageTimer >= 1.9) {
-        this.autoStage = 'INSERT';
-        this.stageTimer = 0;
+      if (this.stageTimer >= 1.95) {
+        this.transitionAutoStage('INSERT');
       }
     } else if (this.autoStage === 'INSERT') {
       this.phaseCode = 'PHASE 04/06';
       this.missionStageLabel = `${tag} // SUB-MM 5-DOF JACOBIAN IK MICRO-INSERTION`;
-      const u = THREE.MathUtils.clamp(this.stageTimer / 2.0, 0, 1);
-      const smoothU = u * u * (3 - 2 * u);
+      const smoothU = easeCubic(this.stageTimer / 2.0);
       const arcY = Math.sin(smoothU * Math.PI) * 0.24;
 
-      this.leftTargetWorld.lerpVectors(carouselPickupPos, socketPos.clone().add(new THREE.Vector3(0, 0.04, 0)), smoothU);
+      this.leftTargetWorld.lerpVectors(
+        this.leftStageStart,
+        socketPos.clone().add(new THREE.Vector3(0, 0.04, 0)),
+        smoothU
+      );
       this.leftTargetWorld.y += arcY;
-      this.rightTargetWorld.set(socketPos.x + 0.20, socketPos.y + 0.22, socketPos.z + 0.16);
 
-      if (this.stageTimer >= 2.1) {
+      const cureApproachR = new THREE.Vector3(socketPos.x + 0.18, socketPos.y + 0.21, socketPos.z + 0.15);
+      this.rightTargetWorld.lerpVectors(this.rightStageStart, cureApproachR, smoothU);
+
+      if (this.stageTimer >= 2.15) {
         oceanAudio.playServoLock();
-        this.autoStage = 'UV_CURE';
-        this.stageTimer = 0;
+        this.transitionAutoStage('UV_CURE');
       }
     } else if (this.autoStage === 'UV_CURE') {
       this.phaseCode = 'PHASE 05/06';
       this.missionStageLabel = `${tag} // 405nm UV BIO-CEMENT LASER CURING`;
       this.uvLaserActive = true;
       this.leftTargetWorld.copy(socketPos).add(new THREE.Vector3(0, 0.04, 0));
-      this.rightTargetWorld.set(
-        socketPos.x + 0.16 + Math.sin(t * 9) * 0.03,
+      const smoothCureOrbit = new THREE.Vector3(
+        socketPos.x + 0.16 + Math.sin(t * 2.5) * 0.016,
         socketPos.y + 0.18,
-        socketPos.z + 0.14 + Math.cos(t * 9) * 0.03
+        socketPos.z + 0.14 + Math.cos(t * 2.5) * 0.016
       );
+      this.rightTargetWorld.lerpVectors(this.rightStageStart, smoothCureOrbit, easeCubic(this.stageTimer / 0.55));
 
       if (this.heldCoral) {
         const progress = THREE.MathUtils.clamp(this.stageTimer / 2.05, 0, 1);
         this.setCoralBioluminescence(this.heldCoral, 0.35 + progress * 2.2);
-        if (this.sensorMode !== 'optical') this.applyActiveSensorMaterials();
       }
 
       if (this.stageTimer >= 2.05) {
@@ -1924,26 +2003,33 @@ export class ThalassaSimEngine {
         }
         socket.grafted = true;
         (socket.reticle.material as THREE.MeshBasicMaterial).color.setHex(0x4ade80);
-        this.leftArm.gripperClosed = 0;
-        this.autoStage = 'BLOOM';
-        this.stageTimer = 0;
+        this.leftArm.targetGripperClosed = 0;
+        this.transitionAutoStage('BLOOM');
       }
     } else if (this.autoStage === 'BLOOM') {
       this.phaseCode = 'PHASE 06/06';
       this.missionStageLabel = `${tag} // GRAFT BONDED — BIOLUMINESCENCE ACTIVE`;
-      this.leftTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(-0.38, -0.36, 0.88));
-      this.rightTargetWorld.copy(this.rovRoot.position).add(new THREE.Vector3(0.38, -0.36, 0.88));
+      const u = easeCubic(this.stageTimer / 1.0);
+      this.leftTargetWorld.lerpVectors(
+        this.leftStageStart,
+        this.rovRoot.position.clone().add(new THREE.Vector3(-0.38, -0.36, 0.88)),
+        u
+      );
+      this.rightTargetWorld.lerpVectors(
+        this.rightStageStart,
+        this.rovRoot.position.clone().add(new THREE.Vector3(0.38, -0.36, 0.88)),
+        u
+      );
 
-      if (this.stageTimer >= 1.15) {
+      if (this.stageTimer >= 1.2) {
         this.activeSocketIdx++;
         if (this.activeSocketIdx >= this.sockets.length) {
-          this.autoStage = 'COMPLETE';
           this.ecosystemReborn = true;
           this.shockwaveProgress = 0.01;
+          this.transitionAutoStage('COMPLETE');
         } else {
-          this.autoStage = 'SCAN';
+          this.transitionAutoStage('SCAN');
         }
-        this.stageTimer = 0;
       }
     }
   }
