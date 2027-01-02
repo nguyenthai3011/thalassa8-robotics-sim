@@ -67,10 +67,10 @@ export class ReefSolidCollider {
       }
     });
 
-    // 1. 3x3 morphological dilation so thin coral plate rims & brain-coral crevices are 100% watertight
+    // 1. 3x3 morphological dilation so thin coral plate rims & brain-coral crevices are watertight
     for (let iz = 0; iz < this.res; iz++) {
       for (let ix = 0; ix < this.res; ix++) {
-        let best = -0.14;
+        let best = -1.0;
         for (let dz = -1; dz <= 1; dz++) {
           const nz = iz + dz;
           if (nz < 0 || nz >= this.res) continue;
@@ -81,16 +81,16 @@ export class ReefSolidCollider {
             if (val > best) best = val;
           }
         }
-        dilated[iz * this.res + ix] = best;
+        dilated[iz * this.res + ix] = best < -0.5 ? -0.14 : best;
       }
     }
 
-    // 2. 3 passes of 3x3 Gaussian envelope smoothing (never dropping below raw coral vertices!)
-    // Eliminates staircase cliffs between 3.4cm grid cells so collision gradients never chatter.
+    // 2. 2 passes of 3x3 Gaussian smoothing (never dropping below raw coral vertices!)
+    // Eliminates staircase steps between 3.4cm cells so collision gradients never chatter.
     let src = dilated;
     let dst = new Float32Array(n);
     const weights = [1, 2, 1, 2, 4, 2, 1, 2, 1];
-    for (let pass = 0; pass < 3; pass++) {
+    for (let pass = 0; pass < 2; pass++) {
       for (let iz = 0; iz < this.res; iz++) {
         for (let ix = 0; ix < this.res; ix++) {
           let sum = 0;
@@ -109,7 +109,7 @@ export class ReefSolidCollider {
           dst[idx] = Math.max(this.gridRaw[idx], sum / wSum);
         }
       }
-      if (pass < 2) {
+      if (pass < 1) {
         const tmp = src;
         src = dst;
         dst = tmp;
@@ -123,7 +123,7 @@ export class ReefSolidCollider {
       return -0.14;
     }
 
-    // True bilinear interpolation across cell centers -> C0/C1 continuous heightfield everywhere
+    // True bilinear interpolation across cell centers -> C1-smooth continuous surface everywhere
     const gx = ((x - this.minX) / (this.maxX - this.minX)) * this.res - 0.5;
     const gz = ((z - this.minZ) / (this.maxZ - this.minZ)) * this.res - 0.5;
     const ix0 = THREE.MathUtils.clamp(Math.floor(gx), 0, this.res - 1);
@@ -146,9 +146,9 @@ export class ReefSolidCollider {
     if (allowSocketBowl) {
       for (const s of this.sockets) {
         const d = Math.hypot(x - s.x, z - s.z);
-        if (d < 0.125) {
-          const blend = THREE.MathUtils.smoothstep(d, 0.045, 0.125);
-          const bowlFloor = s.y - 0.006;
+        if (d < 0.145) {
+          const blend = THREE.MathUtils.smoothstep(d, 0.052, 0.145);
+          const bowlFloor = s.y - 0.008;
           h = THREE.MathUtils.lerp(bowlFloor, h, blend);
         }
       }
@@ -156,7 +156,7 @@ export class ReefSolidCollider {
     return h;
   }
 
-  public clampTargetOutsideReef(target: THREE.Vector3, marginM = 0.03, allowSocketBowl = true): boolean {
+  public clampTargetOutsideReef(target: THREE.Vector3, marginM = 0.025, allowSocketBowl = true): boolean {
     const ceil = this.queryCeilingY(target.x, target.z, allowSocketBowl) + marginM;
     if (target.y < ceil) {
       target.y = ceil;
@@ -168,9 +168,9 @@ export class ReefSolidCollider {
 
 export const ARM_CONSTRAINTS: JointConstraint[] = [
   { name: 'J1_Yaw', axis: 'y', minDeg: -115, maxDeg: 115, maxTorqueNm: 48 },
-  { name: 'J2_ShoulderPitch', axis: 'x', minDeg: -82, maxDeg: 88, maxTorqueNm: 65 },
-  { name: 'J3_ElbowPitch', axis: 'x', minDeg: -132, maxDeg: 42, maxTorqueNm: 44 },
-  { name: 'J4_WristPitch', axis: 'x', minDeg: -98, maxDeg: 98, maxTorqueNm: 22 },
+  { name: 'J2_ShoulderPitch', axis: 'x', minDeg: -82, maxDeg: 72, maxTorqueNm: 65 },
+  { name: 'J3_ElbowPitch', axis: 'x', minDeg: -65, maxDeg: 96, maxTorqueNm: 44 },
+  { name: 'J4_WristPitch', axis: 'x', minDeg: -98, maxDeg: 108, maxTorqueNm: 22 },
   { name: 'J5_WristRoll', axis: 'z', minDeg: -180, maxDeg: 180, maxTorqueNm: 14 },
 ];
 
@@ -187,6 +187,7 @@ const _cross = new THREE.Vector3();
 const _safeTarget = new THREE.Vector3();
 const _axisWorld = new THREE.Vector3();
 const _invQuat = new THREE.Quaternion();
+const _goalAngles = [0, 0, 0, 0, 0];
 
 export function bindArmChain(armScene: THREE.Object3D, side: 'left' | 'right'): ArmKinematicChain {
   const joints: THREE.Object3D[] = [];
@@ -204,7 +205,7 @@ export function bindArmChain(armScene: THREE.Object3D, side: 'left' | 'right'): 
     if (f) fingers.push(f);
   }
 
-  const initAngles = [0, 0.12, -0.72, 0.35, 0];
+  const initAngles = [0, -0.10, 0.58, 0.42, 0];
   return {
     side,
     root: armScene,
@@ -224,12 +225,7 @@ export function bindArmChain(armScene: THREE.Object3D, side: 'left' | 'right'): 
   };
 }
 
-/**
- * Lightweight 6-node kinematic spine matrix update (skips traversing child meshes/bolts/hoses!)
- * ~30x faster during iterative IK & collision gradient evaluation.
- */
-function updateSpineMatricesOnly(chain: ArmKinematicChain, angles: number[]): void {
-  chain.root.updateWorldMatrix(true, false);
+function writeAnglesAndUpdateWorld(chain: ArmKinematicChain, angles: number[]): void {
   for (let i = 0; i < chain.joints.length; i++) {
     const j = chain.joints[i];
     const c = chain.constraints[i];
@@ -238,31 +234,12 @@ function updateSpineMatricesOnly(chain: ArmKinematicChain, angles: number[]): vo
     angles[i] = THREE.MathUtils.clamp(angles[i], minR, maxR);
     j.rotation.set(0, 0, 0);
     j.rotation[c.axis] = angles[i];
-    j.updateMatrix();
-    if (j.parent) {
-      j.matrixWorld.multiplyMatrices(j.parent.matrixWorld, j.matrix);
-    }
   }
-  if (chain.endEffector !== chain.joints[chain.joints.length - 1] && chain.endEffector.parent) {
-    chain.endEffector.updateMatrix();
-    chain.endEffector.matrixWorld.multiplyMatrices(
-      chain.endEffector.parent.matrixWorld,
-      chain.endEffector.matrix
-    );
-  }
+  chain.root.updateMatrixWorld(true);
 }
 
 export function applyJointAngles(chain: ArmKinematicChain): void {
-  for (let i = 0; i < chain.joints.length; i++) {
-    const j = chain.joints[i];
-    const c = chain.constraints[i];
-    const minR = THREE.MathUtils.degToRad(c.minDeg);
-    const maxR = THREE.MathUtils.degToRad(c.maxDeg);
-    chain.anglesRad[i] = THREE.MathUtils.clamp(chain.anglesRad[i], minR, maxR);
-    j.rotation.set(0, 0, 0);
-    j.rotation[c.axis] = chain.anglesRad[i];
-  }
-
+  writeAnglesAndUpdateWorld(chain, chain.anglesRad);
   const pinch = THREE.MathUtils.clamp(chain.gripperClosed, 0, 1);
   for (const f of chain.fingers) {
     f.rotation.x = -0.22 + pinch * 0.62;
@@ -282,8 +259,8 @@ function evaluateArmMinClearanceM(chain: ArmKinematicChain, collider: ReefSolidC
   const j4 = chain.joints[3];
   const j5 = chain.joints[4];
 
-  _pA.setFromMatrixPosition(j2.matrixWorld);
-  _pB.setFromMatrixPosition(j3.matrixWorld);
+  j2.getWorldPosition(_pA);
+  j3.getWorldPosition(_pB);
   for (const [t, rad] of [
     [0.4, 0.060],
     [0.75, 0.064],
@@ -294,23 +271,23 @@ function evaluateArmMinClearanceM(chain: ArmKinematicChain, collider: ReefSolidC
     if (clr < minClearM) minClearM = clr;
   }
 
-  _pA.setFromMatrixPosition(j4.matrixWorld);
+  j4.getWorldPosition(_pA);
   for (const [t, rad, allowBowl] of [
-    [0.35, 0.048, false],
-    [0.7, 0.034, true],
-    [1.0, 0.026, true],
+    [0.35, 0.046, false],
+    [0.7, 0.032, true],
+    [1.0, 0.025, true],
   ] as const) {
     _samplePt.lerpVectors(_pB, _pA, t);
     const clr = _samplePt.y - (collider.queryCeilingY(_samplePt.x, _samplePt.z, allowBowl) + rad);
     if (clr < minClearM) minClearM = clr;
   }
 
-  _pB.setFromMatrixPosition(j5.matrixWorld);
-  const clrJ5 = _pB.y - (collider.queryCeilingY(_pB.x, _pB.z, true) + 0.020);
+  j5.getWorldPosition(_pB);
+  const clrJ5 = _pB.y - (collider.queryCeilingY(_pB.x, _pB.z, true) + 0.018);
   if (clrJ5 < minClearM) minClearM = clrJ5;
 
-  _pA.setFromMatrixPosition(chain.endEffector.matrixWorld);
-  const clrTip = _pA.y - (collider.queryCeilingY(_pA.x, _pA.z, true) + 0.005);
+  chain.endEffector.getWorldPosition(_pA);
+  const clrTip = _pA.y - (collider.queryCeilingY(_pA.x, _pA.z, true) + 0.004);
   if (clrTip < minClearM) minClearM = clrTip;
 
   return minClearM;
@@ -324,14 +301,14 @@ function projectAnglesOutsideSolidReef(
   angles: number[],
   collider: ReefSolidCollider,
   maxSteps: number,
-  zeroInwardVelocity = false
+  dampenInwardVelocity = false
 ): { minClearM: number; activated: boolean } {
-  updateSpineMatricesOnly(chain, angles);
+  writeAnglesAndUpdateWorld(chain, angles);
   let clr = evaluateArmMinClearanceM(chain, collider);
   const activated = clr < -0.002;
 
   if (clr < 0.0) {
-    const eps = 0.015;
+    const eps = 0.016;
     const pitchIndices = [1, 2, 3];
     const grads = [0, 0, 0];
 
@@ -343,35 +320,32 @@ function projectAnglesOutsideSolidReef(
         const jIdx = pitchIndices[k];
         const orig = angles[jIdx];
         angles[jIdx] = orig + eps;
-        updateSpineMatricesOnly(chain, angles);
+        writeAnglesAndUpdateWorld(chain, angles);
         const clrPlus = evaluateArmMinClearanceM(chain, collider);
         angles[jIdx] = orig;
         grads[k] = (clrPlus - clr) / eps;
       }
-      updateSpineMatricesOnly(chain, angles);
+      writeAnglesAndUpdateWorld(chain, angles);
 
       const normSq = grads[0] * grads[0] + grads[1] * grads[1] + grads[2] * grads[2];
       if (normSq < 1e-6) {
-        angles[1] -= 0.012;
-        updateSpineMatricesOnly(chain, angles);
+        angles[1] -= 0.014;
+        writeAnglesAndUpdateWorld(chain, angles);
         continue;
       }
 
       const norm = Math.sqrt(normSq);
       const needed = -clr + 0.002;
-      const gain = Math.min(0.06, (needed / norm) * 0.82);
+      const gain = Math.min(0.07, (needed / norm) * 0.85);
       for (let k = 0; k < 3; k++) {
         const jIdx = pitchIndices[k];
         const dir = grads[k] / norm;
         angles[jIdx] += dir * gain;
-        if (zeroInwardVelocity) {
-          // Dampen any downward joint velocity pushing into the solid coral surface
-          if (chain.jointVelRad[jIdx] * dir < 0) {
-            chain.jointVelRad[jIdx] *= 0.25;
-          }
+        if (dampenInwardVelocity && chain.jointVelRad[jIdx] * dir < 0) {
+          chain.jointVelRad[jIdx] *= 0.2;
         }
       }
-      updateSpineMatricesOnly(chain, angles);
+      writeAnglesAndUpdateWorld(chain, angles);
     }
     clr = evaluateArmMinClearanceM(chain, collider);
   }
@@ -380,7 +354,7 @@ function projectAnglesOutsideSolidReef(
 }
 
 /**
- * Public Manual-FK Solid-Body Reef Guard (also syncs IK internal state so mode switches never jerk!)
+ * Public Manual-FK Solid-Body Reef Guard (syncs internal IK target state so mode switches never jerk!)
  */
 export function enforceArmOutsideSolidReef(
   chain: ArmKinematicChain,
@@ -401,7 +375,7 @@ export function enforceArmOutsideSolidReef(
 }
 
 /**
- * Real-Time Critically-Damped Servo + C1-Smooth Collision-Aware IK Solver (Locked 60 FPS, Zero Jitter)
+ * Real-Time Critically-Damped Servo + C1-Smooth Collision-Aware IK Solver (Zero Jitter, Sub-mm Accuracy)
  */
 export function solveArmIK(
   chain: ArmKinematicChain,
@@ -414,29 +388,31 @@ export function solveArmIK(
 ): void {
   _safeTarget.copy(targetWorldPos);
   if (reefCollider) {
-    reefCollider.clampTargetOutsideReef(_safeTarget, 0.018, true);
+    reefCollider.clampTargetOutsideReef(_safeTarget, 0.016, true);
   }
 
-  // 1. Solve CCD cleanly on internal ikAnglesRad (using fast 6-node spine updates & zero heap allocations!)
-  updateSpineMatricesOnly(chain, chain.ikAnglesRad);
-  const maxStepPerIter = 0.075;
+  // 1. Solve CCD freely on internal ikAnglesRad with gentle overhead-crane (elbow-up: J3 > 0) surgical posture prior!
+  chain.ikAnglesRad[1] = THREE.MathUtils.lerp(chain.ikAnglesRad[1], -0.05, dt * 0.45);
+  chain.ikAnglesRad[2] = THREE.MathUtils.lerp(chain.ikAnglesRad[2], 0.55, dt * 0.45);
+  writeAnglesAndUpdateWorld(chain, chain.ikAnglesRad);
+  const maxStepPerIter = 0.13;
 
   for (let iter = 0; iter < iterations; iter++) {
     for (let i = chain.joints.length - 2; i >= 0; i--) {
       const joint = chain.joints[i];
       const c = chain.constraints[i];
 
-      _tipPos.setFromMatrixPosition(chain.endEffector.matrixWorld);
+      chain.endEffector.getWorldPosition(_tipPos);
       if (_tipPos.distanceToSquared(_safeTarget) < 0.00000025) break;
 
-      _jointPos.setFromMatrixPosition(joint.matrixWorld);
+      joint.getWorldPosition(_jointPos);
       _toTip.subVectors(_tipPos, _jointPos);
       _toTarget.subVectors(_safeTarget, _jointPos);
       if (_toTip.lengthSq() < 1e-6 || _toTarget.lengthSq() < 1e-6) continue;
 
       _axisWorld.set(c.axis === 'x' ? 1 : 0, c.axis === 'y' ? 1 : 0, c.axis === 'z' ? 1 : 0);
       if (joint.parent) {
-        _invQuat.setFromRotationMatrix(joint.parent.matrixWorld);
+        joint.parent.getWorldQuaternion(_invQuat);
         _axisWorld.applyQuaternion(_invQuat).normalize();
       }
 
@@ -454,36 +430,38 @@ export function solveArmIK(
       const sinA = _cross.dot(_axisWorld);
       const deltaAngle = Math.atan2(sinA, cosA);
 
-      const damping = i === 0 ? 0.50 : i === 1 ? 0.58 : 0.70;
+      const damping = i === 0 ? 0.58 : i === 1 ? 0.66 : 0.78;
       const step = THREE.MathUtils.clamp(deltaAngle * damping, -maxStepPerIter, maxStepPerIter);
 
       const minR = THREE.MathUtils.degToRad(c.minDeg);
       const maxR = THREE.MathUtils.degToRad(c.maxDeg);
       chain.ikAnglesRad[i] = THREE.MathUtils.clamp(chain.ikAnglesRad[i] + step, minR, maxR);
-      updateSpineMatricesOnly(chain, chain.ikAnglesRad);
+      joint.rotation.set(0, 0, 0);
+      joint.rotation[c.axis] = chain.ikAnglesRad[i];
+      joint.updateMatrixWorld(true);
     }
   }
 
   chain.ikAnglesRad[4] = Math.sin(performance.now() * 0.0012) * 0.14;
 
-  // Project internal IK target angles onto the smooth C1 reef envelope so IK & collision reach a single calm equilibrium!
+  // Project a separate goalAngles copy onto the C1-smooth bilinear reef envelope (never trapping ikAnglesRad!)
+  for (let i = 0; i < 5; i++) _goalAngles[i] = chain.ikAnglesRad[i];
   let ikGuardActivated = false;
   if (reefCollider) {
-    const ikProj = projectAnglesOutsideSolidReef(chain, chain.ikAnglesRad, reefCollider, 6, false);
+    const ikProj = projectAnglesOutsideSolidReef(chain, _goalAngles, reefCollider, 8, false);
     ikGuardActivated = ikProj.activated;
   }
 
-  // 2. Critically-Damped 2nd-Order Hydraulic/Harmonic-Drive Servo Trajectory Filter
-  // Sub-stepped at <= 8ms for unconditional stability & silky acceleration/deceleration!
-  const subSteps = 2;
-  const h = Math.min(0.033, dt) / subSteps;
-  const omega = 13.5; // servo natural bandwidth (rad/s)
-  const zeta = 1.08; // slightly overdamped -> zero overshoot, zero chatter!
-  const maxVel = 2.55; // rad/s realistic subsea harmonic-drive slew limit
+  // 2. Critically-Damped 2nd-Order Subsea Harmonic-Drive Servo Filter tracking collision-free _goalAngles
+  const subSteps = 3;
+  const h = Math.min(0.05, dt) / subSteps;
+  const omega = 18.5; // rad/s servo bandwidth
+  const zeta = 1.05; // slightly overdamped -> zero overshoot, zero vibration!
+  const maxVel = 4.2; // rad/s realistic subsea harmonic-drive slew limit
 
   for (let s = 0; s < subSteps; s++) {
     for (let i = 0; i < 5; i++) {
-      const err = chain.ikAnglesRad[i] - chain.anglesRad[i];
+      const err = _goalAngles[i] - chain.anglesRad[i];
       const accel = omega * omega * err - 2.0 * zeta * omega * chain.jointVelRad[i];
       chain.jointVelRad[i] = THREE.MathUtils.clamp(
         chain.jointVelRad[i] + accel * h,

@@ -795,8 +795,8 @@ export class ThalassaSimEngine {
       );
 
       // 3. Assemble Ultra-HD 2K Open-Duct Manta ROV Hull + 6 High-Contrast Brushed-Titanium Thrusters
-      // Hover at (0, 1.78, -0.36) — elevated & ahead of the rear Brain Coral dome for a 100% clear surgical corridor!
-      this.rovBaseNominal.set(0, 1.78, -0.36);
+      // Hover at (0, 1.76, -0.28) — clear overhead crane surgical geometry for all 3 carved reef sockets!
+      this.rovBaseNominal.set(0, 1.76, -0.28);
       this.rovRoot.position.copy(this.rovBaseNominal);
       this.rovRoot.add(hull);
       this.scene.add(this.rovRoot);
@@ -841,8 +841,8 @@ export class ThalassaSimEngine {
         this.impellerRotors.push(rotor);
       });
 
-      // 4. Ventral 5-Slot Rotating Coral Specimen Nursery Carousel
-      carousel.position.set(0, -0.18, 0.08);
+      // 4. Ventral 5-Slot Rotating Coral Specimen Nursery Carousel (forward surgical bay for ergonomic front-of-shoulder reach)
+      carousel.position.set(0, -0.18, 0.16);
       this.rovRoot.add(carousel);
       this.registerInspectableMaterials(carousel);
       this.carouselTray = carousel.getObjectByName('CarouselTray') ?? carousel;
@@ -1846,9 +1846,9 @@ export class ThalassaSimEngine {
       return;
     }
 
-    const carouselPickupPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.08, -0.24, 0.20));
-    const basketDropPos = this.rovRoot.position.clone().add(new THREE.Vector3(0.0, -0.19, -0.16));
-    const leftStowPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.36, -0.38, 0.85));
+    const carouselPickupPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.12, -0.25, 0.40));
+    const basketDropPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.15, -0.24, 0.38));
+    const leftStowPos = this.rovRoot.position.clone().add(new THREE.Vector3(-0.35, -0.38, 0.82));
     const socketPos = socket.worldPos;
     const tag = `SOCKET 0${this.activeSocketIdx + 1}/03`;
 
